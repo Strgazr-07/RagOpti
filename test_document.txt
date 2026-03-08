@@ -1,0 +1,41 @@
+RAG Pipeline Optimizer - Product Documentation
+
+1. Introduction
+The RAG Pipeline Optimizer is a tool designed to help developers find the best configuration for their Retrieval-Augmented Generation systems. It compares multiple pipeline strategies simultaneously and uses AI to evaluate which one works best.
+
+2. Key Features
+- Parallel Pipeline Testing: Run 4 different RAG configurations at once
+- AI-Powered Evaluation: Uses Google Gemini as an intelligent judge
+- Beautiful Dashboard: Modern React-based visualization
+- Document Support: Handles PDF, DOCX, TXT, and Markdown files
+
+3. How It Works
+Step 1: Upload your documents to create a knowledge base
+Step 2: The system chunks documents using different strategies
+Step 3: Each chunk is converted to embeddings using Gemini
+Step 4: When you ask a question, all 4 pipelines retrieve relevant chunks
+Step 5: Each pipeline generates an answer using the retrieved context
+Step 6: Gemini evaluates each answer on accuracy, relevance, and completeness
+Step 7: Results are displayed with the winning pipeline highlighted
+
+4. Pipeline Configurations
+Pipeline A: Uses 800-character chunks, optimized for balanced retrieval
+Pipeline B: Uses 1500-character chunks, better for context-heavy questions
+Pipeline C: Uses 1000-character chunks with reranking for improved relevance
+Pipeline D: Uses 1200-character chunks with reranking for comprehensive answers
+
+5. Evaluation Metrics
+- Accuracy: Is the answer factually correct?
+- Relevance: Does the answer address the question?
+- Completeness: Does it cover all important aspects?
+- Coherence: Is the answer well-structured?
+- Groundedness: Is it based on the provided documents?
+
+6. Technical Stack
+Backend: Python with FastAPI
+Frontend: React with Tailwind CSS
+AI: Google Gemini for embeddings and generation
+Vector Store: In-memory with cosine similarity search
+
+7. Contact
+For support, please contact the development team.

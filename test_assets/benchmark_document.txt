@@ -1,0 +1,31 @@
+Northwind Analytics Internal Operations Handbook
+
+Company overview
+Northwind Analytics is a 140-person analytics software company with offices in Bengaluru and Pune. The company supports customers in retail, logistics, and insurance. The product team maintains a retrieval-augmented assistant called Compass that helps employees find internal policies and technical notes.
+
+Support operations
+The customer support desk is available from 8:00 AM to 8:00 PM Indian Standard Time, Monday through Saturday. Urgent production incidents reported outside those hours are routed to the on-call engineer. Standard support tickets are acknowledged within 4 business hours. Priority-1 incidents are acknowledged within 30 minutes.
+
+Travel policy
+Employees must obtain manager approval before booking any domestic or international travel. Domestic hotel bookings are capped at 7000 INR per night, excluding taxes. International hotel bookings require finance approval if the nightly rate exceeds 180 USD. Taxi reimbursement is allowed for airport transfers and for travel after 9:30 PM. Personal sightseeing, minibar charges, and seat-upgrade fees are not reimbursable.
+
+Leave policy
+Full-time employees receive 24 days of annual leave per calendar year. Unused annual leave can be carried over, but only up to 5 days into the next year. Sick leave does not carry over. Employees working for fewer than 6 months are not eligible for sabbatical leave. Sabbatical leave may be requested only after 4 continuous years of service and requires HR review.
+
+Security policy
+All laptops must use full-disk encryption and automatic screen lock after 10 minutes of inactivity. Passwords must be rotated every 180 days. Customer production data may not be copied into personal cloud storage. USB storage devices are blocked by default and may be enabled only for security-approved exceptions. Multi-factor authentication is mandatory for VPN, Git hosting, and payroll access.
+
+Engineering guidelines
+Compass currently uses a shared retrieval index with 400-character chunks and 40-character overlap for evaluation runs. Pipeline A uses top_k 3 without reranking and is tuned for precision and speed. Pipeline B uses top_k 5 without reranking for broader retrieval. Pipeline C uses top_k 5 with reranking for higher precision. Pipeline D uses top_k 7 with reranking for maximum coverage on complex questions. Larger context sometimes improves completeness, but it can also introduce unsupported details if the answer generator over-generalizes.
+
+Expense policy
+Meals during approved travel are reimbursable up to 1200 INR per day for domestic trips and 45 USD per day for international trips. Team celebration expenses require director approval if the total cost exceeds 15000 INR. Hardware purchases above 50000 INR require two vendor quotes.
+
+Hiring policy
+Interview panels for engineering roles must include at least one interviewer from outside the immediate hiring team. Candidate feedback must be submitted within 24 hours of the interview. Offer approval requires sign-off from the hiring manager and the finance partner for level 5 and above roles.
+
+Remote work policy
+Employees may work remotely up to 3 days per week with manager approval. Fully remote exceptions are allowed only for roles explicitly listed as remote-first. Employees must use the company VPN when accessing internal dashboards from outside the office network. Home internet reimbursement is capped at 1500 INR per month.
+
+Product notes
+Compass answers should be based only on retrieved internal documents. If the answer is not present in the retrieved context, the assistant should say that the information is not available. Internal experiments showed that short, precise answers were often preferred by reviewers over longer answers that added speculation.
