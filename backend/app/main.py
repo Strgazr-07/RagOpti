@@ -3,15 +3,14 @@ RAG Pipeline Optimizer - FastAPI Backend
 Main application entry point with all API endpoints
 """
 
-import asyncio
-import os
-import uuid
-from datetime import datetime
-from typing import List, Optional, Dict, Any
-
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from typing import List, Optional, Dict, Any
+import uuid
+import os
+from datetime import datetime
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -20,16 +19,7 @@ load_dotenv()
 from app.services.document_processor import DocumentProcessor
 from app.services.rag_pipelines import RAGPipelineManager
 from app.services.evaluator import PipelineEvaluator
-from app.services.ollama_client import OllamaClient
 from app.services.storage import StorageService
-
-
-def _read_positive_int(name: str, default: int) -> int:
-    """Read a positive integer environment variable with a safe fallback."""
-    try:
-        return max(1, int(os.getenv(name, str(default))))
-    except (TypeError, ValueError):
-        return default
 
 app = FastAPI(
     title="RAG Pipeline Optimizer",
@@ -106,12 +96,6 @@ async def root():
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    """Close shared outbound HTTP clients cleanly."""
-    await OllamaClient.aclose()
 
 
 @app.post("/upload")
@@ -193,48 +177,45 @@ async def query_pipelines(request: QueryRequest):
 async def query_pipelines_batch(request: BatchQueryRequest):
     """Query all RAG pipelines with multiple queries and compare results"""
     try:
-        batch_concurrency = _read_positive_int("BATCH_QUERY_CONCURRENCY", 2)
-        semaphore = asyncio.Semaphore(batch_concurrency)
-
-        async def process_single_query(index: int, query: str):
+        async def process_single_query(query: str):
             """Process a single query through all pipelines"""
-            async with semaphore:
-                print(f"\n=== Processing query: '{query[:50]}...' ===")
-
-                pipeline_results = await pipeline_manager.run_all_pipelines(
-                    session_id=request.session_id,
-                    query=query
-                )
-
-                evaluation_results = await evaluator.evaluate_all(
-                    query=query,
-                    pipeline_results=pipeline_results
-                )
-
-                recommendation = evaluator.generate_recommendation(evaluation_results)
-
-                await storage.store_evaluation(
-                    session_id=request.session_id,
-                    query=query,
-                    results=evaluation_results,
-                    recommendation=recommendation
-                )
-
-                return index, {
-                    "query": query,
-                    "results": evaluation_results,
-                    "recommendation": recommendation,
-                    "timestamp": datetime.utcnow().isoformat()
-                }
-
-        all_query_results_with_index = await asyncio.gather(*[
-            process_single_query(index, query)
-            for index, query in enumerate(request.queries)
-        ])
-        all_query_results = [
-            result
-            for _, result in sorted(all_query_results_with_index, key=lambda item: item[0])
-        ]
+            # Run all 4 pipelines in parallel
+            pipeline_results = await pipeline_manager.run_all_pipelines(
+                session_id=request.session_id,
+                query=query
+            )
+            
+            # Evaluate results using AI judge (also parallel)
+            evaluation_results = await evaluator.evaluate_all(
+                query=query,
+                pipeline_results=pipeline_results
+            )
+            
+            # Generate recommendation for this query
+            recommendation = evaluator.generate_recommendation(evaluation_results)
+            
+            # Store results for dashboard
+            await storage.store_evaluation(
+                session_id=request.session_id,
+                query=query,
+                results=evaluation_results,
+                recommendation=recommendation
+            )
+            
+            return {
+                "query": query,
+                "results": evaluation_results,
+                "recommendation": recommendation,
+                "timestamp": datetime.utcnow().isoformat()
+            }
+        
+        # Process all queries (sequentially to avoid overwhelming local LLM)
+        # But each query processes all 4 pipelines in parallel
+        all_query_results = []
+        for query in request.queries:
+            print(f"\n=== Processing query: '{query[:50]}...' ===")
+            result = await process_single_query(query)
+            all_query_results.append(result)
         
         # Aggregate scores per pipeline
         aggregated_pipeline_scores = {}
@@ -250,8 +231,6 @@ async def query_pipelines_batch(request: BatchQueryRequest):
                         'total_coherence': 0,
                         'total_accuracy': 0,
                         'total_completeness': 0,
-                        'total_groundedness': 0,
-                        'total_overall': 0,
                         'total_latency': 0,
                         'count': 0
                     }
@@ -260,8 +239,6 @@ async def query_pipelines_batch(request: BatchQueryRequest):
                 agg['total_coherence'] += scores.get('coherence', 0)
                 agg['total_accuracy'] += scores.get('accuracy', 0)
                 agg['total_completeness'] += scores.get('completeness', 0)
-                agg['total_groundedness'] += scores.get('groundedness', 0)
-                agg['total_overall'] += scores.get('overall', 0)
                 agg['total_latency'] += latency
                 agg['count'] += 1
         
@@ -275,9 +252,9 @@ async def query_pipelines_batch(request: BatchQueryRequest):
                     'avg_coherence': agg['total_coherence'] / count,
                     'avg_accuracy': agg['total_accuracy'] / count,
                     'avg_completeness': agg['total_completeness'] / count,
-                    'avg_groundedness': agg['total_groundedness'] / count,
                     'avg_latency_ms': agg['total_latency'] / count,
-                    'overall_score': agg['total_overall'] / count
+                    'overall_score': (agg['total_relevance'] + agg['total_coherence'] + 
+                                     agg['total_accuracy'] + agg['total_completeness']) / (count * 4)
                 }
         
         # Find best pipeline overall

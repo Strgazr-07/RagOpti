@@ -45,7 +45,6 @@ class VectorStore:
     def __init__(self, persist_directory: str = None):
         self.persist_directory = persist_directory or os.getenv("QDRANT_PERSIST_DIR", "./data/qdrant_db")
         self._collection_dimensions: Dict[str, int] = {}
-        self._known_collections = set()
     
     def _get_client(self) -> QdrantClient:
         """Get the global singleton Qdrant client"""
@@ -77,11 +76,11 @@ class VectorStore:
             vector_dim = len(vectors[0])
             
             # Check if collection exists, create if not
-            collection_names = await self._get_collection_names(client, refresh=True)
+            collections = client.get_collections().collections
+            collection_names = [c.name for c in collections]
             
             if collection_name not in collection_names:
-                await asyncio.to_thread(
-                    client.create_collection,
+                client.create_collection(
                     collection_name=collection_name,
                     vectors_config=VectorParams(
                         size=vector_dim,
@@ -89,7 +88,6 @@ class VectorStore:
                     )
                 )
                 print(f"[Qdrant] Created collection '{collection_name}' with {vector_dim} dimensions")
-                self._known_collections.add(collection_name)
             
             self._collection_dimensions[collection_name] = vector_dim
             
@@ -116,8 +114,7 @@ class VectorStore:
                 ))
             
             # Upsert points
-            await asyncio.to_thread(
-                client.upsert,
+            client.upsert(
                 collection_name=collection_name,
                 points=points
             )
@@ -137,7 +134,8 @@ class VectorStore:
         collection_name = self._sanitize_collection_name(store_key)
         
         # Check if collection exists
-        collection_names = await self._get_collection_names(client)
+        collections = client.get_collections().collections
+        collection_names = [c.name for c in collections]
         
         if collection_name not in collection_names:
             print(f"[Qdrant] Collection '{collection_name}' not found")
@@ -145,8 +143,7 @@ class VectorStore:
         
         # Search in Qdrant using query_points (new API in qdrant-client 1.7+)
         try:
-            results = await asyncio.to_thread(
-                client.query_points,
+            results = client.query_points(
                 collection_name=collection_name,
                 query=query_vector,
                 limit=top_k,
@@ -185,10 +182,9 @@ class VectorStore:
             collection_name = self._sanitize_collection_name(store_key)
             
             try:
-                await asyncio.to_thread(client.delete_collection, collection_name=collection_name)
+                client.delete_collection(collection_name=collection_name)
                 if collection_name in self._collection_dimensions:
                     del self._collection_dimensions[collection_name]
-                self._known_collections.discard(collection_name)
                 print(f"[Qdrant] Deleted collection '{collection_name}'")
             except Exception as e:
                 print(f"[Qdrant] Could not delete collection '{collection_name}': {e}")
@@ -200,7 +196,7 @@ class VectorStore:
         collection_name = self._sanitize_collection_name(store_key)
         
         try:
-            info = await asyncio.to_thread(client.get_collection, collection_name=collection_name)
+            info = client.get_collection(collection_name=collection_name)
             return {
                 "exists": True,
                 "num_vectors": info.points_count,
@@ -213,21 +209,13 @@ class VectorStore:
     async def list_stores(self) -> List[str]:
         """List all collections"""
         client = self._get_client()
-        return await self._get_collection_names(client, refresh=True)
+        collections = client.get_collections().collections
+        return [c.name for c in collections]
     
     async def collection_exists(self, store_key: str) -> bool:
         """Check if a collection exists"""
         client = self._get_client()
         collection_name = self._sanitize_collection_name(store_key)
         
-        collection_names = await self._get_collection_names(client)
-        return collection_name in collection_names
-
-    async def _get_collection_names(self, client: QdrantClient, refresh: bool = False) -> List[str]:
-        """Fetch collection names once and keep a local cache."""
-        if not refresh and self._known_collections:
-            return list(self._known_collections)
-
-        collections = await asyncio.to_thread(lambda: client.get_collections().collections)
-        self._known_collections = {c.name for c in collections}
-        return list(self._known_collections)
+        collections = client.get_collections().collections
+        return collection_name in [c.name for c in collections]

@@ -4,40 +4,28 @@ Handles LLM interactions for response generation and reranking using local Ollam
 No rate limits - runs entirely on local machine
 """
 
-import asyncio
 import os
 from typing import List, Dict, Any, Tuple, Optional
+import httpx
+import json
 from flashrank import Ranker, RerankRequest
-
-from app.services.ollama_client import OllamaClient
 
 
 class LLMService:
     """Service for LLM-based operations using local Ollama and FlashRank for reranking"""
-
-    _shared_ranker: Optional[Ranker] = None
-    _ranker_initialized = False
     
     def __init__(self, model: str = None):
         self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
         self.base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        self.ollama_client = OllamaClient(self.base_url)
-        self.ranker = self._get_shared_ranker()
-
-    @classmethod
-    def _get_shared_ranker(cls) -> Optional[Ranker]:
-        """Load the FlashRank model once for the entire process."""
-        if not cls._ranker_initialized:
-            print("Initializing FlashRank ranker...")
-            try:
-                cls._shared_ranker = Ranker()
-            except Exception as e:
-                print(f"Failed to initialize FlashRank: {e}. Reranking will fallback to simple mode.")
-                cls._shared_ranker = None
-            finally:
-                cls._ranker_initialized = True
-
-        return cls._shared_ranker
+        
+        # Initialize FlashRank (uses a small, fast ONNX model ~40MB)
+        # Defaults to ms-marco-TinyBERT-L-2-v2 which is very fast
+        print("Initializing FlashRank ranker...")
+        try:
+            self.ranker = Ranker()
+        except Exception as e:
+            print(f"Failed to initialize FlashRank: {e}. Reranking will fallback to simple mode.")
+            self.ranker = None
     
     async def generate_response(
         self,
@@ -57,28 +45,32 @@ Question: {query}
 
 Answer:"""
         
-        try:
-            data = await self.ollama_client.generate(
-                payload={
-                    "model": self.model,
-                    "prompt": f"{system_prompt}\n\n{user_prompt}",
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.3,
-                        "num_predict": 256,
-                        "num_ctx": 4096
-                    }
-                },
-                timeout=90.0
-            )
-
-            content = data.get("response", "")
-            token_count = data.get("eval_count", 0)
-
-            return content, token_count
-        except Exception as e:
-            print(f"LLM generation error: {e}")
-            return "I apologize, but I encountered an error generating the response.", 0
+        async with httpx.AsyncClient() as client:
+            try:
+                response = await client.post(
+                    f"{self.base_url}/api/generate",
+                    json={
+                        "model": self.model,
+                        "prompt": f"{system_prompt}\n\n{user_prompt}",
+                        "stream": False,
+                        "options": {
+                            "temperature": 0.3,
+                            "num_predict": 256,
+                            "num_ctx": 4096
+                        }
+                    },
+                    timeout=90.0
+                )
+                response.raise_for_status()
+                data = response.json()
+                
+                content = data.get("response", "")
+                token_count = data.get("eval_count", 0)
+                
+                return content, token_count
+            except Exception as e:
+                print(f"LLM generation error: {e}")
+                return "I apologize, but I encountered an error generating the response.", 0
     
     async def rerank_documents(
         self,
@@ -91,42 +83,32 @@ Answer:"""
         if not documents or not self.ranker:
             return documents[:top_k]
             
-        return await asyncio.to_thread(
-            self._rerank_documents_sync,
-            query,
-            documents,
-            top_k
-        )
-
-    def _rerank_documents_sync(
-        self,
-        query: str,
-        documents: List[Dict[str, Any]],
-        top_k: int
-    ) -> List[Dict[str, Any]]:
-        """Run FlashRank off the event loop so async pipeline execution stays concurrent."""
         try:
+            # Prepare passages for FlashRank
             passages = []
             for i, doc in enumerate(documents):
                 content = doc.get("content", doc.get("document", {}).get("content", ""))
                 passages.append({
                     "id": i,
-                    "text": content[:1000],
+                    "text": content[:1000],  # Limit text length for reranking
                     "meta": {"original_index": i}
                 })
-
+            
+            # Perform reranking using the correct API
             rerank_request = RerankRequest(query=query, passages=passages)
             results = self.ranker.rerank(rerank_request)
-
+            
+            # Sort and filter original documents
             reranked_docs = []
             for res in results:
                 original_idx = res["meta"]["original_index"]
                 doc = documents[original_idx].copy()
                 doc["rerank_score"] = res["score"]
                 reranked_docs.append(doc)
-
+            
             print(f"Reranked {len(documents)} docs -> top {len(reranked_docs[:top_k])}")
             return reranked_docs[:top_k]
+            
         except Exception as e:
             print(f"Reranking error: {e}. Returning original order.")
             return documents[:top_k]

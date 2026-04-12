@@ -250,8 +250,7 @@ class SentenceTransformerEmbedder(BaseEmbedder):
     """Local sentence-transformers embedding model"""
     
     def __init__(self, model: str = "all-MiniLM-L6-v2"):
-        default_model = os.getenv("SENTENCE_TRANSFORMER_MODEL", "all-MiniLM-L6-v2")
-        self.model_name = default_model if model in {"sentence-transformers", "sentence_transformers"} else model
+        self.model_name = model
         self.dimensions = 384
         self._model = None
     
@@ -304,10 +303,6 @@ class EmbeddingService:
     
     def __init__(self, model: str = "gemini-embedding"):
         self.model = model
-        if model.startswith("sentence-transformers:"):
-            self.embedder = SentenceTransformerEmbedder(model.split(":", 1)[1])
-            return
-
         embedder_class = self.EMBEDDER_MAP.get(model, GeminiEmbedder)
         self.embedder = embedder_class(model)
     

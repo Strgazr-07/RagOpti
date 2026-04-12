@@ -29,7 +29,6 @@ venv/
 ENV/
 env/
 .venv/
-backend/venv/
 
 # IDE
 .idea/
@@ -42,8 +41,6 @@ backend/venv/
 .env
 .env.local
 .env.*.local
-backend/.env
-frontend/.env
 
 # Logs
 *.log
@@ -55,7 +52,6 @@ Thumbs.db
 
 # Node modules
 node_modules/
-frontend/node_modules/
 
 # Build output
 frontend/build/
@@ -63,15 +59,10 @@ frontend/dist/
 
 # Data files
 data/
-backend/data/
-backend/model_cache/
 *.json
 !package.json
 !package-lock.json
 !tsconfig.json
-!frontend/package.json
-!frontend/package-lock.json
-!test_assets/*.json
 
 # Docker
 .docker/

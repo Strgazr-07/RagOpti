@@ -17,14 +17,6 @@ from app.services.vector_store import VectorStore
 from app.services.llm_service import LLMService
 
 
-def _read_positive_int(name: str, default: int) -> int:
-    """Read a positive integer environment variable with a safe fallback."""
-    try:
-        return max(1, int(os.getenv(name, str(default))))
-    except (TypeError, ValueError):
-        return default
-
-
 @dataclass
 class PipelineConfig:
     name: str
@@ -118,37 +110,29 @@ class StandardRAGPipeline(RAGPipeline):
         )
         print(f"[{self.config.name}] Indexed {len(all_chunks)} chunks for session {session_id}")
     
-    async def query(
-        self,
-        session_id: str,
-        query: str,
-        shared_store_key: str = None,
-        precomputed_retrieved: Optional[List[Dict[str, Any]]] = None
-    ) -> PipelineResult:
+    async def query(self, session_id: str, query: str, shared_store_key: str = None) -> PipelineResult:
         """Query the pipeline and generate response
         
         Args:
             session_id: The session ID
             query: The user's query
             shared_store_key: If provided, use this key for retrieval (for shared index)
-            precomputed_retrieved: Shared retrieval candidates computed once by the manager
         """
         
         start_time = time.time()
         print(f"\n[{self.config.name}] Processing query: '{query[:50]}...'")
         
-        if precomputed_retrieved is None:
-            query_embedding = await self.embedding_service.embed_query(query)
-
-            store_key = shared_store_key or f"{session_id}_{self.config.name}"
-            retrieved = await self.vector_store.search(
-                store_key=store_key,
-                query_vector=query_embedding,
-                top_k=self.config.top_k * 2,
-                threshold=0.01
-            )
-        else:
-            retrieved = [chunk.copy() for chunk in precomputed_retrieved]
+        # Embed query
+        query_embedding = await self.embedding_service.embed_query(query)
+        
+        # Retrieve relevant chunks - use shared key if provided
+        store_key = shared_store_key or f"{session_id}_{self.config.name}"
+        retrieved = await self.vector_store.search(
+            store_key=store_key,
+            query_vector=query_embedding,
+            top_k=self.config.top_k * 2,  # Retrieve more, filter later
+            threshold=0.01  # Lowered threshold to ensure retrieval
+        )
         
         print(f"[{self.config.name}] Retrieved {len(retrieved)} chunks")
         for i, chunk in enumerate(retrieved[:3]):
@@ -254,10 +238,6 @@ class RAGPipelineManager:
     
     def __init__(self):
         self.pipelines: Dict[str, RAGPipeline] = {}
-        self._shared_store_keys: Dict[str, str] = {}
-        self._user_preferences: Dict[str, List[UserPipelinePreference]] = {}
-        self._custom_pipelines: Dict[str, Dict[str, CustomPipelineConfig]] = {}
-        self.pipeline_concurrency = _read_positive_int("PIPELINE_MAX_CONCURRENCY", 2)
         self._initialize_pipelines()
     
     def _initialize_pipelines(self):
@@ -268,14 +248,13 @@ class RAGPipelineManager:
         # This allows us to index ONCE and query with different strategies
         base_chunk_size = 400
         base_overlap = 40
-        embedding_model = os.getenv("RAG_EMBEDDING_MODEL", "cohere-embed-v3")
         
         configs = [
             PipelineConfig(
                 name="pipeline_a_balanced",
                 chunk_size=base_chunk_size,
                 chunk_overlap=base_overlap,
-                embedding_model=embedding_model,
+                embedding_model="cohere-embed-v3",
                 reranking_enabled=False,
                 top_k=3,
                 description="Fast: Low top_k, no reranking (Speed Focus)"
@@ -284,7 +263,7 @@ class RAGPipelineManager:
                 name="pipeline_b_large_context",
                 chunk_size=base_chunk_size,
                 chunk_overlap=base_overlap,
-                embedding_model=embedding_model,
+                embedding_model="cohere-embed-v3",
                 reranking_enabled=False,
                 top_k=5,
                 description="Balanced: More chunks, standard retrieval (General Use)"
@@ -293,7 +272,7 @@ class RAGPipelineManager:
                 name="pipeline_c_reranking",
                 chunk_size=base_chunk_size,
                 chunk_overlap=base_overlap,
-                embedding_model=embedding_model,
+                embedding_model="cohere-embed-v3",
                 reranking_enabled=True,
                 top_k=5,
                 description="Precision: Reranking with FlashRank (Accuracy Focus)"
@@ -302,7 +281,7 @@ class RAGPipelineManager:
                 name="pipeline_d_hybrid",
                 chunk_size=base_chunk_size,
                 chunk_overlap=base_overlap,
-                embedding_model=embedding_model,
+                embedding_model="cohere-embed-v3",
                 reranking_enabled=True,
                 top_k=7,
                 description="Max Coverage: High top_k + Reranking (Complex Queries)"
@@ -330,6 +309,7 @@ class RAGPipelineManager:
         await first_pipeline.index(session_id, documents, shared_store_key=shared_store_key)
         
         # Store the shared key for querying
+        self._shared_store_keys = getattr(self, '_shared_store_keys', {})
         self._shared_store_keys[session_id] = shared_store_key
         
         print("Indexing complete (shared index created)")
@@ -339,8 +319,22 @@ class RAGPipelineManager:
         session_id: str,
         query: str
     ) -> List[PipelineResult]:
-        """Run query through all pipelines using shared retrieval and bounded concurrency."""
-        return await self._run_pipelines(session_id, query, list(self.pipelines.keys()))
+        """Run query through all pipelines SEQUENTIALLY to avoid GPU overload"""
+        
+        # Get the shared store key for this session
+        shared_store_key = getattr(self, '_shared_store_keys', {}).get(session_id, f"{session_id}_shared")
+        
+        results = []
+        for name, pipeline in self.pipelines.items():
+            try:
+                print(f"Running {name}...")
+                result = await pipeline.query(session_id, query, shared_store_key=shared_store_key)
+                print(f"Completed {name}")
+                results.append(result)
+            except Exception as e:
+                print(f"Pipeline {name} error: {e}")
+        
+        return results
     
     async def run_specific_pipelines(
         self,
@@ -348,14 +342,25 @@ class RAGPipelineManager:
         query: str,
         pipeline_names: List[str]
     ) -> List[PipelineResult]:
-        """Run only the requested pipelines using shared retrieval candidates."""
-        valid_pipeline_names = [name for name in pipeline_names if name in self.pipelines]
-
+        """Run query through ONLY the specified pipelines (for custom pipeline efficiency)"""
+        
+        # Get the shared store key for this session
+        shared_store_key = getattr(self, '_shared_store_keys', {}).get(session_id, f"{session_id}_shared")
+        
+        results = []
         for name in pipeline_names:
-            if name not in self.pipelines:
+            if name in self.pipelines:
+                try:
+                    print(f"Running {name}...")
+                    result = await self.pipelines[name].query(session_id, query, shared_store_key=shared_store_key)
+                    print(f"Completed {name}")
+                    results.append(result)
+                except Exception as e:
+                    print(f"Pipeline {name} error: {e}")
+            else:
                 print(f"Pipeline {name} not found, skipping")
-
-        return await self._run_pipelines(session_id, query, valid_pipeline_names)
+        
+        return results
     
     def get_pipeline_configs(self) -> List[Dict[str, Any]]:
         """Get all pipeline configurations"""
@@ -382,13 +387,17 @@ class RAGPipelineManager:
         await first_pipeline.vector_store.delete_store(shared_store_key)
         
         # Clean up the stored key
-        if session_id in self._shared_store_keys:
+        if hasattr(self, '_shared_store_keys') and session_id in self._shared_store_keys:
             del self._shared_store_keys[session_id]
     
     # ==================== CUSTOM PIPELINE FUSION FEATURE ====================
     
     def record_preference(self, session_id: str, query: str, preferred_pipeline: str) -> None:
         """Record user's preferred pipeline for a query"""
+        
+        if not hasattr(self, '_user_preferences'):
+            self._user_preferences = {}
+        
         if session_id not in self._user_preferences:
             self._user_preferences[session_id] = []
         
@@ -402,6 +411,10 @@ class RAGPipelineManager:
     
     def get_preferences(self, session_id: str) -> List[Dict[str, Any]]:
         """Get all recorded preferences for a session"""
+        
+        if not hasattr(self, '_user_preferences'):
+            return []
+        
         preferences = self._user_preferences.get(session_id, [])
         return [
             {
@@ -414,7 +427,8 @@ class RAGPipelineManager:
     
     def analyze_preferences(self, session_id: str) -> Dict[str, Any]:
         """Analyze user preferences to suggest optimal pipeline configuration"""
-        preferences = self._user_preferences.get(session_id, [])
+        
+        preferences = self._user_preferences.get(session_id, []) if hasattr(self, '_user_preferences') else []
         
         if not preferences:
             return {"error": "No preferences recorded yet"}
@@ -495,6 +509,8 @@ class RAGPipelineManager:
         )
         
         # Store custom pipelines
+        if not hasattr(self, '_custom_pipelines'):
+            self._custom_pipelines = {}
         if session_id not in self._custom_pipelines:
             self._custom_pipelines[session_id] = {}
         
@@ -527,7 +543,7 @@ class RAGPipelineManager:
         start_time = time.time()
         
         # Get custom pipeline config
-        if session_id not in self._custom_pipelines:
+        if not hasattr(self, '_custom_pipelines') or session_id not in self._custom_pipelines:
             raise ValueError(f"No custom pipelines found for session {session_id}")
         
         custom_config = self._custom_pipelines[session_id].get(custom_pipeline_name)
@@ -543,12 +559,13 @@ class RAGPipelineManager:
             # Use provided results
             source_results = {r.pipeline_name: r for r in existing_results}
         else:
-            pipeline_results = await self.run_specific_pipelines(
-                session_id=session_id,
-                query=query,
-                pipeline_names=custom_config.source_pipelines
-            )
-            source_results = {r.pipeline_name: r for r in pipeline_results}
+            # Run source pipelines if results not provided
+            shared_store_key = getattr(self, '_shared_store_keys', {}).get(session_id, f"{session_id}_shared")
+            source_results = {}
+            for pipeline_name in custom_config.source_pipelines:
+                if pipeline_name in self.pipelines:
+                    result = await self.pipelines[pipeline_name].query(session_id, query, shared_store_key)
+                    source_results[pipeline_name] = result
         
         # Get results for our source pipelines
         results_to_fuse = [source_results[name] for name in custom_config.source_pipelines if name in source_results]
@@ -675,8 +692,8 @@ Reply with ONLY the text of the best answer, nothing else."""
     
     def get_custom_pipelines(self, session_id: str) -> List[Dict[str, Any]]:
         """Get all custom pipelines for a session"""
-
-        if session_id not in self._custom_pipelines:
+        
+        if not hasattr(self, '_custom_pipelines') or session_id not in self._custom_pipelines:
             return []
         
         return [
@@ -688,91 +705,3 @@ Reply with ONLY the text of the best answer, nothing else."""
             }
             for config in self._custom_pipelines[session_id].values()
         ]
-
-    async def _run_pipelines(
-        self,
-        session_id: str,
-        query: str,
-        pipeline_names: List[str]
-    ) -> List[PipelineResult]:
-        """Run a set of pipelines with one shared retrieval pass per embedding profile."""
-        if not pipeline_names:
-            return []
-
-        shared_store_key = self._shared_store_keys.get(session_id, f"{session_id}_shared")
-        shared_candidates = await self._prepare_shared_candidates(
-            query=query,
-            pipeline_names=pipeline_names,
-            shared_store_key=shared_store_key
-        )
-        semaphore = asyncio.Semaphore(self.pipeline_concurrency)
-
-        async def run_single_pipeline(name: str) -> Optional[PipelineResult]:
-            pipeline = self.pipelines[name]
-            try:
-                async with semaphore:
-                    print(f"Running {name}...")
-                    result = await pipeline.query(
-                        session_id=session_id,
-                        query=query,
-                        shared_store_key=shared_store_key,
-                        precomputed_retrieved=shared_candidates.get(name)
-                    )
-                    print(f"Completed {name}")
-                    return result
-            except Exception as e:
-                print(f"Pipeline {name} error: {e}")
-                return None
-
-        results = await asyncio.gather(*(run_single_pipeline(name) for name in pipeline_names))
-        return [result for result in results if result is not None]
-
-    async def _prepare_shared_candidates(
-        self,
-        query: str,
-        pipeline_names: List[str],
-        shared_store_key: str
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """Retrieve once per embedding profile and fan out candidates to matching pipelines."""
-        grouped_pipelines: Dict[tuple[str, str], Dict[str, Any]] = {}
-
-        for name in pipeline_names:
-            pipeline = self.pipelines[name]
-            group_key = (pipeline.config.embedding_model, shared_store_key)
-
-            if group_key not in grouped_pipelines:
-                grouped_pipelines[group_key] = {
-                    "pipeline": pipeline,
-                    "names": [],
-                    "search_top_k": 0
-                }
-
-            grouped_pipelines[group_key]["names"].append(name)
-            grouped_pipelines[group_key]["search_top_k"] = max(
-                grouped_pipelines[group_key]["search_top_k"],
-                pipeline.config.top_k * 2
-            )
-
-        shared_candidates: Dict[str, List[Dict[str, Any]]] = {}
-
-        async def prepare_group(group: Dict[str, Any]) -> None:
-            pipeline = group["pipeline"]
-            search_top_k = group["search_top_k"]
-
-            query_embedding = await pipeline.embedding_service.embed_query(query)
-            retrieved = await pipeline.vector_store.search(
-                store_key=shared_store_key,
-                query_vector=query_embedding,
-                top_k=search_top_k,
-                threshold=0.01
-            )
-
-            print(
-                f"Prepared {len(retrieved)} shared candidates for {', '.join(group['names'])}"
-            )
-
-            for pipeline_name in group["names"]:
-                shared_candidates[pipeline_name] = retrieved
-
-        await asyncio.gather(*(prepare_group(group) for group in grouped_pipelines.values()))
-        return shared_candidates

@@ -114,21 +114,14 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
   // Filter out any null/undefined or error results
   const validResults = currentResults.filter(r => r && r.pipeline_name && r.scores);
   
-  const overallBatchWinner = isBatchResult ? results.best_pipeline : null;
-  const selectedQueryWinner = currentRecommendation?.best_overall || (
-    validResults.length > 0
-      ? (() => {
-          const topResult = [...validResults].sort((a, b) => (b.scores?.overall || 0) - (a.scores?.overall || 0))[0];
-          return topResult
-            ? { pipeline: topResult.pipeline_name, score: topResult.scores?.overall || 0 }
-            : null;
-        })()
-      : null
-  );
-
-  const bestPipelineResult = validResults.find(
-    r => r.pipeline_name === selectedQueryWinner?.pipeline
-  );
+  // For batch results, use the best_pipeline from aggregated data
+  const bestOverall = isBatchResult 
+    ? results.best_pipeline 
+    : currentRecommendation?.best_overall;
+  
+  const bestPipelineResult = isBatchResult && results.best_pipeline
+    ? validResults.find(r => r.pipeline_name === results.best_pipeline.name)
+    : validResults.find(r => r.pipeline_name === bestOverall?.pipeline);
 
   // Prepare chart data - use aggregated averages for batch, or current results for single
   const chartResults = isBatchResult && results.pipeline_averages
@@ -217,14 +210,9 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
       >
         <h1 className="text-3xl font-bold text-gray-900 mb-2">Results</h1>
         {isBatchResult ? (
-          <div className="space-y-1">
-            <p className="text-gray-500">
-              Analyzed <span className="text-gray-700 font-medium">{results.total_queries} queries</span> across all pipelines
-            </p>
-            <p className="text-sm text-gray-500">
-              Selected query: <span className="text-gray-700 font-medium">"{currentQueryResult?.query || ''}"</span>
-            </p>
-          </div>
+          <p className="text-gray-500">
+            Analyzed <span className="text-gray-700 font-medium">{results.total_queries} queries</span> across all pipelines
+          </p>
         ) : (
           <p className="text-gray-500">
             Query: <span className="text-gray-700 font-medium">"{currentQueryResult?.query || results.query}"</span>
@@ -262,7 +250,7 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
       )}
 
       {/* Aggregated Best Pipeline Card for Batch Results */}
-      {isBatchResult && overallBatchWinner && (
+      {isBatchResult && results.best_pipeline && (
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -277,14 +265,14 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
               <div>
                 <p className="text-sm font-medium text-white/80">OVERALL BEST PIPELINE</p>
                 <h2 className="text-2xl font-bold">
-                  {getPipelineLabel(overallBatchWinner.name)}
+                  {getPipelineLabel(results.best_pipeline.name)}
                 </h2>
-                <p className="text-sm text-white/70">{getPipelineDescription(overallBatchWinner.name)}</p>
+                <p className="text-sm text-white/70">{getPipelineDescription(results.best_pipeline.name)}</p>
               </div>
             </div>
             <div className="text-right">
               <div className="text-4xl font-bold">
-                {(overallBatchWinner.scores.overall_score * 100).toFixed(0)}%
+                {(results.best_pipeline.scores.overall_score * 100).toFixed(0)}%
               </div>
               <p className="text-sm text-white/80">Average Score</p>
             </div>
@@ -292,19 +280,19 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
           <div className="mt-4 pt-4 border-t border-white/20 grid grid-cols-2 md:grid-cols-4 gap-4">
             <div>
               <p className="text-xs text-white/60">Avg Relevance</p>
-              <p className="text-lg font-semibold">{(overallBatchWinner.scores.avg_relevance * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_relevance * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Coherence</p>
-              <p className="text-lg font-semibold">{(overallBatchWinner.scores.avg_coherence * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_coherence * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Accuracy</p>
-              <p className="text-lg font-semibold">{(overallBatchWinner.scores.avg_accuracy * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_accuracy * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Latency</p>
-              <p className="text-lg font-semibold">{overallBatchWinner.scores.avg_latency_ms.toFixed(0)}ms</p>
+              <p className="text-lg font-semibold">{results.best_pipeline.scores.avg_latency_ms.toFixed(0)}ms</p>
             </div>
           </div>
         </motion.div>
@@ -331,19 +319,21 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
                     <StarIcon className="w-4 h-4 text-yellow-300 fill-yellow-300" />
                   </div>
                   <p className="text-white font-semibold">
-                    {getPipelineLabel(bestPipelineResult.pipeline_name)} - {getPipelineDescription(bestPipelineResult.pipeline_name)}
+                    {PIPELINE_LABELS[bestPipelineResult.pipeline_name]} • {PIPELINE_DESCRIPTIONS[bestPipelineResult.pipeline_name]}
                   </p>
                 </div>
               </div>
               <div className="text-right">
                 <div className="text-3xl font-bold text-white">
-                  {selectedQueryWinner?.score
-                    ? (selectedQueryWinner.score * 100).toFixed(0)
-                    : bestPipelineResult?.scores?.overall
-                      ? (bestPipelineResult.scores.overall * 100).toFixed(0)
-                      : 'N/A'}%
+                  {isBatchResult && results.best_pipeline?.scores?.overall_score
+                    ? (results.best_pipeline.scores.overall_score * 100).toFixed(0)
+                    : bestOverall?.score 
+                      ? (bestOverall.score * 100).toFixed(0) 
+                      : bestPipelineResult?.scores?.overall 
+                        ? (bestPipelineResult.scores.overall * 100).toFixed(0)
+                        : 'N/A'}%
                 </div>
-                <p className="text-sm text-white/80">{isBatchResult ? 'Query Score' : 'Overall Score'}</p>
+                <p className="text-sm text-white/80">Overall Score</p>
               </div>
             </div>
           </div>
@@ -391,12 +381,10 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
           className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100"
         >
           <div className="flex items-center justify-between mb-4">
-            <h3 className="font-semibold text-gray-900">{isBatchResult ? 'Average Quality Comparison' : 'Quality Comparison'}</h3>
+            <h3 className="font-semibold text-gray-900">Quality Comparison</h3>
             <HelpTooltip 
               title="Quality Metrics"
-              content={isBatchResult
-                ? "This radar chart shows average pipeline performance across all submitted queries."
-                : "This radar chart shows how each pipeline performs across different quality dimensions: accuracy, relevance, coherence, completeness, and groundedness."}
+              content="This radar chart shows how each pipeline performs across different quality dimensions: accuracy, relevance, coherence, completeness, and groundedness."
               position="left"
             />
           </div>
@@ -450,12 +438,10 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
           className="bg-white rounded-2xl p-6 shadow-sm border border-gray-100"
         >
           <div className="flex items-center justify-between mb-4">
-            <h3 className="font-semibold text-gray-900">{isBatchResult ? 'Average Ranking Across Queries' : 'Overall Ranking'}</h3>
+            <h3 className="font-semibold text-gray-900">Overall Ranking</h3>
             <HelpTooltip 
               title="Overall Score"
-              content={isBatchResult
-                ? "This chart uses the average score across all submitted queries. The selected query winner may differ."
-                : "The overall score combines all quality metrics into a single number. Higher is better. The winning pipeline has the highest overall score."}
+              content="The overall score combines all quality metrics into a single number. Higher is better. The winning pipeline has the highest overall score."
               position="left"
             />
           </div>
