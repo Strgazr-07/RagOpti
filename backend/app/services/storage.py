@@ -6,9 +6,13 @@ Handles persistence of evaluation results and session data
 import json
 import os
 from typing import List, Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import asyncio
 from collections import defaultdict
+
+from app.services.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 
 class StorageService:
@@ -33,7 +37,7 @@ class StorageService:
                     self.evaluations = defaultdict(list, data.get("evaluations", {}))
                     self.sessions = data.get("sessions", {})
         except Exception as e:
-            print(f"Error loading data: {e}")
+            logger.warning("Could not load persisted data: %s", e)
     
     async def _persist_data(self):
         """Persist data to disk"""
@@ -47,7 +51,7 @@ class StorageService:
                     "sessions": self.sessions
                 }, f, indent=2, default=str)
         except Exception as e:
-            print(f"Error persisting data: {e}")
+            logger.error("Failed to persist data: %s", e)
     
     async def store_evaluation(
         self,
@@ -63,7 +67,7 @@ class StorageService:
                 "query": query,
                 "results": results,
                 "recommendation": recommendation,
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.now(timezone.utc).isoformat()
             }
             
             self.evaluations[session_id].append(evaluation)
@@ -71,12 +75,12 @@ class StorageService:
             # Update session info
             if session_id not in self.sessions:
                 self.sessions[session_id] = {
-                    "created_at": datetime.utcnow().isoformat(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
                     "query_count": 0
                 }
             
             self.sessions[session_id]["query_count"] += 1
-            self.sessions[session_id]["last_query_at"] = datetime.utcnow().isoformat()
+            self.sessions[session_id]["last_query_at"] = datetime.now(timezone.utc).isoformat()
             
             # Persist to disk
             await self._persist_data()

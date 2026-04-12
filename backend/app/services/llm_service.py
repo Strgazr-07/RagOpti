@@ -1,137 +1,154 @@
 """
 LLM Service
-Handles LLM interactions for response generation and reranking using local Ollama (Phi-3.5)
-No rate limits - runs entirely on local machine
+Local response generation and reranking via Ollama + FlashRank.
+No external API calls — runs entirely on-device.
 """
 
 import os
-from typing import List, Dict, Any, Tuple, Optional
-import httpx
-import json
-from flashrank import Ranker, RerankRequest
+from typing import Any, Dict, List, Optional, Tuple
+
+from flashrank import Ranker, RerankRequest  # type: ignore
+
+from app.services.logging_config import get_logger
+from app.services.ollama_client import OllamaClient
+
+logger = get_logger(__name__)
 
 
 class LLMService:
-    """Service for LLM-based operations using local Ollama and FlashRank for reranking"""
-    
+    """Generate answers with local Ollama and rerank with FlashRank."""
+
+    _shared_ranker: Optional[Ranker] = None
+    _ranker_init_attempted = False
+
     def __init__(self, model: str = None):
-        self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+        self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
         self.base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        
-        # Initialize FlashRank (uses a small, fast ONNX model ~40MB)
-        # Defaults to ms-marco-TinyBERT-L-2-v2 which is very fast
-        print("Initializing FlashRank ranker...")
+        self.max_tokens = max(48, int(os.getenv("OLLAMA_GENERATE_MAX_TOKENS", "96")))
+        self.max_context = max(1024, int(os.getenv("OLLAMA_GENERATE_CONTEXT", "3072")))
+        self.fallback_models = [
+            os.getenv("OLLAMA_FALLBACK_MODEL"),
+            os.getenv("OLLAMA_REWRITE_MODEL"),
+            "qwen2.5:1.5b",
+        ]
+        self.ollama_client = OllamaClient(self.base_url)
+
+        logger.info("LLMService: model=%s", self.model)
+        self.ranker = self._get_shared_ranker()
+
+    @classmethod
+    def _get_shared_ranker(cls) -> Optional[Ranker]:
+        if cls._shared_ranker is not None:
+            return cls._shared_ranker
+        if cls._ranker_init_attempted:
+            return None
+
+        cls._ranker_init_attempted = True
         try:
-            self.ranker = Ranker()
-        except Exception as e:
-            print(f"Failed to initialize FlashRank: {e}. Reranking will fallback to simple mode.")
-            self.ranker = None
-    
+            cls._shared_ranker = Ranker()
+            logger.info("FlashRank ranker initialised")
+        except Exception as exc:
+            logger.warning("FlashRank init failed (%s); reranking will use score-sort fallback", exc)
+            cls._shared_ranker = None
+        return cls._shared_ranker
+
+    # ------------------------------------------------------------------ #
+    #  Generation                                                          #
+    # ------------------------------------------------------------------ #
+
     async def generate_response(
         self,
         query: str,
         context: str,
-        system_prompt: Optional[str] = None
+        system_prompt: Optional[str] = None,
     ) -> Tuple[str, int]:
-        """Generate a response using local LLM via Ollama"""
-        
         if system_prompt is None:
-            system_prompt = """You are a helpful and precise assistant. Answer the user's question based ONLY on the provided context. If the answer is not in the context, say so."""
-        
-        user_prompt = f"""Context:
-{context}
+            system_prompt = (
+                "You are a precise, helpful assistant. "
+                "Answer the user's question using ONLY the provided context. "
+                "Be concise: use a short paragraph or up to 5 brief bullet points. "
+                "If the answer is not in the context, say so explicitly."
+            )
 
-Question: {query}
+        user_prompt = f"Context:\n{context}\n\nQuestion: {query}\n\nAnswer:"
 
-Answer:"""
-        
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(
-                    f"{self.base_url}/api/generate",
-                    json={
-                        "model": self.model,
-                        "prompt": f"{system_prompt}\n\n{user_prompt}",
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.3,
-                            "num_predict": 256,
-                            "num_ctx": 4096
-                        }
+        try:
+            data = await self.ollama_client.generate_with_fallback(
+                payload={
+                    "model": self.model,
+                    "prompt": f"{system_prompt}\n\n{user_prompt}",
+                    "stream": False,
+                    "keep_alive": "10m",
+                    "options": {
+                        "temperature": 0.1,
+                        "num_predict": self.max_tokens,
+                        "num_ctx": self.max_context,
                     },
-                    timeout=90.0
-                )
-                response.raise_for_status()
-                data = response.json()
-                
-                content = data.get("response", "")
-                token_count = data.get("eval_count", 0)
-                
-                return content, token_count
-            except Exception as e:
-                print(f"LLM generation error: {e}")
-                return "I apologize, but I encountered an error generating the response.", 0
-    
+                },
+                timeout=60.0,
+                fallback_models=self.fallback_models,
+            )
+            resolved_model = data.get("_resolved_model")
+            if resolved_model and resolved_model != self.model:
+                logger.warning("LLMService fallback model selected: %s -> %s", self.model, resolved_model)
+                self.model = resolved_model
+            return data.get("response", ""), data.get("eval_count", 0)
+        except Exception as exc:
+            logger.error("LLM generation error: %s", exc)
+            return (
+                "I encountered an error generating the response. "
+                "Ensure Ollama is running and the model is pulled.",
+                0,
+            )
+
+    # ------------------------------------------------------------------ #
+    #  Reranking (FlashRank cross-encoder)                                #
+    # ------------------------------------------------------------------ #
+
     async def rerank_documents(
         self,
         query: str,
         documents: List[Dict[str, Any]],
-        top_k: int = 5
+        top_k: int = 5,
     ) -> List[Dict[str, Any]]:
-        """Rerank documents using FlashRank (local cross-encoder)"""
-        
-        if not documents or not self.ranker:
-            return documents[:top_k]
-            
+        """Rerank documents using FlashRank's TinyBERT cross-encoder."""
+        if not documents:
+            return []
+
+        if not self.ranker:
+            return self._score_sort_fallback(documents, top_k)
+
         try:
-            # Prepare passages for FlashRank
-            passages = []
-            for i, doc in enumerate(documents):
-                content = doc.get("content", doc.get("document", {}).get("content", ""))
-                passages.append({
+            passages = [
+                {
                     "id": i,
-                    "text": content[:1000],  # Limit text length for reranking
-                    "meta": {"original_index": i}
-                })
-            
-            # Perform reranking using the correct API
-            rerank_request = RerankRequest(query=query, passages=passages)
-            results = self.ranker.rerank(rerank_request)
-            
-            # Sort and filter original documents
-            reranked_docs = []
-            for res in results:
-                original_idx = res["meta"]["original_index"]
-                doc = documents[original_idx].copy()
-                doc["rerank_score"] = res["score"]
-                reranked_docs.append(doc)
-            
-            print(f"Reranked {len(documents)} docs -> top {len(reranked_docs[:top_k])}")
-            return reranked_docs[:top_k]
-            
-        except Exception as e:
-            print(f"Reranking error: {e}. Returning original order.")
-            return documents[:top_k]
-    
-    def _mock_response(self, query: str) -> str:
-        """Generate a mock response when Ollama is not available"""
-        return f"""Based on the provided context, I can answer your question about "{query}".
+                    "text": doc.get("content", doc.get("document", {}).get("content", ""))[:1000],
+                    "meta": {"idx": i},
+                }
+                for i, doc in enumerate(documents)
+            ]
 
-The documents contain relevant information that addresses your query. The key points are:
+            req = RerankRequest(query=query, passages=passages)
+            ranked = self.ranker.rerank(req)
 
-1. The context provides specific details related to your question.
-2. Multiple sources confirm the information presented.
-3. The answer is derived directly from the uploaded documents.
+            out: List[Dict[str, Any]] = []
+            for item in ranked[:top_k]:
+                orig = documents[item["meta"]["idx"]].copy()
+                orig["rerank_score"] = float(item["score"])
+                out.append(orig)
 
-Note: This is a demo response. Make sure Ollama is running with 'ollama serve' and pull the model with 'ollama pull phi3.5'."""
-    
-    def _mock_rerank(self, documents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Fallback reranking based on existing similarity scores"""
-        docs = documents.copy()
-        docs.sort(key=lambda x: x.get("score", 0), reverse=True)
-        
-        for i, doc in enumerate(docs):
-            doc["rerank_position"] = i
-            doc["rerank_score"] = 1.0 - (i * 0.1)
-        
-        return docs
+            logger.info("FlashRank: %d → top %d", len(documents), len(out))
+            return out
+
+        except Exception as exc:
+            logger.error("FlashRank error: %s", exc)
+            return self._score_sort_fallback(documents, top_k)
+
+    @staticmethod
+    def _score_sort_fallback(
+        documents: List[Dict[str, Any]], top_k: int
+    ) -> List[Dict[str, Any]]:
+        docs = sorted(documents, key=lambda d: d.get("score", 0), reverse=True)
+        for i, d in enumerate(docs):
+            d["rerank_score"] = 1.0 - i * 0.05
+        return docs[:top_k]

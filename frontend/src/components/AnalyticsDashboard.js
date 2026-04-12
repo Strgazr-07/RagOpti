@@ -20,25 +20,35 @@ import {
 import { getSessionAnalytics } from '../services/api';
 
 const PIPELINE_COLORS = {
+  // v2 names
+  'pipeline_a_baseline':   '#3b82f6',
+  'pipeline_b_hybrid':     '#8b5cf6',
+  'pipeline_c_hyde':       '#f59e0b',
+  'pipeline_d_multiquery': '#10b981',
+  // legacy
   'pipeline_a_balanced': '#3b82f6',
-  'pipeline_b_large_context': '#ef4444',
+  'pipeline_b_large_context': '#8b5cf6',
   'pipeline_c_reranking': '#f59e0b',
   'pipeline_d_hybrid': '#10b981',
-  // Legacy names for backwards compatibility
   'pipeline_a_small_chunks': '#3b82f6',
-  'pipeline_b_large_chunks': '#ef4444',
+  'pipeline_b_large_chunks': '#8b5cf6',
   'pipeline_a': '#3b82f6',
-  'pipeline_b': '#ef4444',
+  'pipeline_b': '#8b5cf6',
   'pipeline_c': '#f59e0b',
   'pipeline_d': '#10b981',
 };
 
 const PIPELINE_LABELS = {
+  // v2 names
+  'pipeline_a_baseline':   'A — Baseline',
+  'pipeline_b_hybrid':     'B — Hybrid',
+  'pipeline_c_hyde':       'C — HyDE',
+  'pipeline_d_multiquery': 'D — Multi-query',
+  // legacy
   'pipeline_a_balanced': 'Pipeline A',
   'pipeline_b_large_context': 'Pipeline B',
   'pipeline_c_reranking': 'Pipeline C',
   'pipeline_d_hybrid': 'Pipeline D',
-  // Legacy names
   'pipeline_a_small_chunks': 'Pipeline A',
   'pipeline_b_large_chunks': 'Pipeline B',
   'pipeline_a': 'Pipeline A',

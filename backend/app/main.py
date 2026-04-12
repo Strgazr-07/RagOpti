@@ -1,33 +1,54 @@
 """
-RAG Pipeline Optimizer - FastAPI Backend
-Main application entry point with all API endpoints
+RAG Pipeline Optimizer — FastAPI Backend  v2
 """
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 import uuid
-import os
-from datetime import datetime
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
 load_dotenv()
 
+from app.services.logging_config import configure_logging, get_logger
 from app.services.document_processor import DocumentProcessor
 from app.services.rag_pipelines import RAGPipelineManager
 from app.services.evaluator import PipelineEvaluator
+from app.services.ollama_client import OllamaClient
 from app.services.storage import StorageService
+
+configure_logging()
+logger = get_logger(__name__)
+
+
+# ── Lifespan ──────────────────────────────────────────────────────────────────
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("RAG Pipeline Optimizer starting up …")
+    yield
+    await OllamaClient.aclose()
+    logger.info("RAG Pipeline Optimizer shutting down.")
+
+
+# ── App ───────────────────────────────────────────────────────────────────────
 
 app = FastAPI(
     title="RAG Pipeline Optimizer",
-    description="Optimize your RAG pipeline by comparing different strategies",
-    version="1.0.0"
+    description=(
+        "Compare four retrieval strategies — Baseline, Hybrid BM25+Dense, "
+        "HyDE, and Multi-query+Reranking — to find the best RAG configuration "
+        "for your data."
+    ),
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# CORS middleware for frontend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -36,12 +57,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize services
 document_processor = DocumentProcessor()
 pipeline_manager = RAGPipelineManager()
 evaluator = PipelineEvaluator()
 storage = StorageService()
 
+
+# ── Request / Response models ─────────────────────────────────────────────────
 
 class QueryRequest(BaseModel):
     query: str
@@ -62,8 +84,8 @@ class PreferenceRequest(BaseModel):
 class CreateCustomPipelineRequest(BaseModel):
     session_id: str
     name: str
-    source_pipelines: List[str]  # e.g., ["pipeline_c_reranking", "pipeline_d_hybrid"]
-    fusion_strategy: str = "synthesize"  # "synthesize", "best_of", or "vote"
+    source_pipelines: List[str]
+    fusion_strategy: str = "synthesize"
 
 
 class CustomPipelineQueryRequest(BaseModel):
@@ -88,375 +110,325 @@ class ComparisonResponse(BaseModel):
     timestamp: str
 
 
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ── Health ────────────────────────────────────────────────────────────────────
+
 @app.get("/")
 async def root():
-    return {"message": "RAG Pipeline Optimizer API", "status": "healthy"}
+    return {"message": "RAG Pipeline Optimizer API v2", "status": "healthy"}
 
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+    return {"status": "healthy", "version": "2.0.0", "timestamp": _now()}
 
+
+# ── Upload ────────────────────────────────────────────────────────────────────
 
 @app.post("/upload")
 async def upload_documents(
     files: List[UploadFile] = File(...),
-    session_id: Optional[str] = None
+    session_id: Optional[str] = None,
 ):
-    """Upload documents to create a knowledge base"""
+    """Upload documents and create a shared vector index for all pipelines."""
     try:
         if not session_id:
             session_id = str(uuid.uuid4())
-        
-        processed_docs = []
+
+        processed: List[Dict[str, Any]] = []
         for file in files:
             content = await file.read()
-            filename = file.filename
-            
-            # Process document
-            doc_info = await document_processor.process_document(
-                content=content,
-                filename=filename,
-                session_id=session_id
+            doc = await document_processor.process_document(
+                content=content, filename=file.filename, session_id=session_id
             )
-            processed_docs.append(doc_info)
-        
-        # Index documents in all pipelines
-        await pipeline_manager.index_documents(session_id, processed_docs)
-        
+            processed.append(doc)
+            logger.info("Processed '%s' (%d chars)", file.filename, doc["char_count"])
+
+        await pipeline_manager.index_documents(session_id, processed)
+
         return {
             "session_id": session_id,
-            "documents_processed": len(processed_docs),
-            "documents": processed_docs,
-            "message": "Documents uploaded and indexed successfully"
+            "documents_processed": len(processed),
+            "documents": processed,
+            "message": "Documents uploaded and indexed successfully",
         }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        import traceback; traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))
 
+
+# ── Query ─────────────────────────────────────────────────────────────────────
 
 @app.post("/query", response_model=ComparisonResponse)
 async def query_pipelines(request: QueryRequest):
-    """Query all RAG pipelines and compare results"""
+    """Run the query through all 4 RAG pipelines and return scored results."""
     try:
-        # Run all 4 pipelines in parallel
         pipeline_results = await pipeline_manager.run_all_pipelines(
-            session_id=request.session_id,
-            query=request.query
+            session_id=request.session_id, query=request.query
         )
-        
-        # Evaluate results using GPT-4o judge
         evaluation_results = await evaluator.evaluate_all(
-            query=request.query,
-            pipeline_results=pipeline_results
+            query=request.query, pipeline_results=pipeline_results
         )
-        
-        # Generate recommendation
         recommendation = evaluator.generate_recommendation(evaluation_results)
-        
-        # Store results for dashboard
+
         await storage.store_evaluation(
             session_id=request.session_id,
             query=request.query,
             results=evaluation_results,
-            recommendation=recommendation
+            recommendation=recommendation,
         )
-        
+
         return ComparisonResponse(
             query=request.query,
             results=evaluation_results,
             recommendation=recommendation,
-            timestamp=datetime.utcnow().isoformat()
+            timestamp=_now(),
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        logger.error("Query error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc))
 
+
+# ── Streaming query (SSE) ─────────────────────────────────────────────────────
+
+@app.post("/query/stream")
+async def query_pipelines_stream(request: QueryRequest):
+    """
+    Server-Sent Events endpoint: emits one JSON event per pipeline as it
+    completes so the UI can render results progressively.
+    """
+    import json as _json
+
+    async def event_generator():
+        shared_key = pipeline_manager._shared_store_keys.get(
+            request.session_id, f"{request.session_id}_shared"
+        )
+        for name, pipeline in pipeline_manager.pipelines.items():
+            try:
+                result = await pipeline.query(
+                    request.session_id, request.query, shared_key
+                )
+                evaluated = await evaluator.evaluate_all(
+                    query=request.query, pipeline_results=[result]
+                )
+                payload = _json.dumps(
+                    {"type": "pipeline_result", "data": evaluated[0]},
+                    default=str,
+                )
+                yield f"data: {payload}\n\n"
+            except Exception as exc:
+                error_payload = _json.dumps(
+                    {"type": "error", "pipeline": name, "detail": str(exc)}
+                )
+                yield f"data: {error_payload}\n\n"
+
+        yield "data: {\"type\": \"done\"}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# ── Batch query ───────────────────────────────────────────────────────────────
 
 @app.post("/query/batch")
 async def query_pipelines_batch(request: BatchQueryRequest):
-    """Query all RAG pipelines with multiple queries and compare results"""
+    """Run multiple queries sequentially and return aggregated pipeline scores."""
     try:
-        async def process_single_query(query: str):
-            """Process a single query through all pipelines"""
-            # Run all 4 pipelines in parallel
-            pipeline_results = await pipeline_manager.run_all_pipelines(
-                session_id=request.session_id,
-                query=query
-            )
-            
-            # Evaluate results using AI judge (also parallel)
-            evaluation_results = await evaluator.evaluate_all(
-                query=query,
-                pipeline_results=pipeline_results
-            )
-            
-            # Generate recommendation for this query
-            recommendation = evaluator.generate_recommendation(evaluation_results)
-            
-            # Store results for dashboard
-            await storage.store_evaluation(
-                session_id=request.session_id,
-                query=query,
-                results=evaluation_results,
-                recommendation=recommendation
-            )
-            
-            return {
-                "query": query,
-                "results": evaluation_results,
-                "recommendation": recommendation,
-                "timestamp": datetime.utcnow().isoformat()
-            }
-        
-        # Process all queries (sequentially to avoid overwhelming local LLM)
-        # But each query processes all 4 pipelines in parallel
-        all_query_results = []
+        all_results: List[Dict[str, Any]] = []
+        agg: Dict[str, Dict[str, Any]] = {}
+
         for query in request.queries:
-            print(f"\n=== Processing query: '{query[:50]}...' ===")
-            result = await process_single_query(query)
-            all_query_results.append(result)
-        
-        # Aggregate scores per pipeline
-        aggregated_pipeline_scores = {}
-        for query_result in all_query_results:
-            for result in query_result["results"]:
-                pipeline_name = result['pipeline_name']
-                scores = result['scores']
-                latency = result['latency_ms']
-                
-                if pipeline_name not in aggregated_pipeline_scores:
-                    aggregated_pipeline_scores[pipeline_name] = {
-                        'total_relevance': 0,
-                        'total_coherence': 0,
-                        'total_accuracy': 0,
-                        'total_completeness': 0,
-                        'total_latency': 0,
-                        'count': 0
-                    }
-                agg = aggregated_pipeline_scores[pipeline_name]
-                agg['total_relevance'] += scores.get('relevance', 0)
-                agg['total_coherence'] += scores.get('coherence', 0)
-                agg['total_accuracy'] += scores.get('accuracy', 0)
-                agg['total_completeness'] += scores.get('completeness', 0)
-                agg['total_latency'] += latency
-                agg['count'] += 1
-        
-        # Calculate average scores per pipeline
-        pipeline_averages = {}
-        for pipeline_name, agg in aggregated_pipeline_scores.items():
-            count = agg['count']
-            if count > 0:
-                pipeline_averages[pipeline_name] = {
-                    'avg_relevance': agg['total_relevance'] / count,
-                    'avg_coherence': agg['total_coherence'] / count,
-                    'avg_accuracy': agg['total_accuracy'] / count,
-                    'avg_completeness': agg['total_completeness'] / count,
-                    'avg_latency_ms': agg['total_latency'] / count,
-                    'overall_score': (agg['total_relevance'] + agg['total_coherence'] + 
-                                     agg['total_accuracy'] + agg['total_completeness']) / (count * 4)
-                }
-        
-        # Find best pipeline overall
-        best_pipeline = max(pipeline_averages.items(), 
-                          key=lambda x: x[1]['overall_score']) if pipeline_averages else None
-        
+            logger.info("Batch: processing '%s...'", query[:50])
+            pipeline_results = await pipeline_manager.run_all_pipelines(
+                session_id=request.session_id, query=query
+            )
+            eval_results = await evaluator.evaluate_all(
+                query=query, pipeline_results=pipeline_results
+            )
+            recommendation = evaluator.generate_recommendation(eval_results)
+            await storage.store_evaluation(
+                session_id=request.session_id, query=query,
+                results=eval_results, recommendation=recommendation,
+            )
+
+            all_results.append({
+                "query": query, "results": eval_results,
+                "recommendation": recommendation, "timestamp": _now(),
+            })
+
+            for r in eval_results:
+                pn = r["pipeline_name"]
+                if pn not in agg:
+                    agg[pn] = {k: 0.0 for k in r["scores"]}
+                    agg[pn].update({"latency": 0.0, "count": 0})
+                for k, v in r["scores"].items():
+                    agg[pn][k] += v
+                agg[pn]["latency"] += r["latency_ms"]
+                agg[pn]["count"] += 1
+
+        averages = {
+            pn: {
+                k: v / d["count"] for k, v in d.items()
+                if k not in ("count", "latency")
+            } | {"avg_latency_ms": d["latency"] / d["count"]}
+            for pn, d in agg.items()
+        }
+
+        best = max(averages.items(), key=lambda x: x[1].get("overall", 0), default=None)
+
         return {
             "session_id": request.session_id,
             "total_queries": len(request.queries),
-            "query_results": all_query_results,
-            "pipeline_averages": pipeline_averages,
-            "best_pipeline": {
-                "name": best_pipeline[0],
-                "scores": best_pipeline[1]
-            } if best_pipeline else None,
-            "timestamp": datetime.utcnow().isoformat()
+            "query_results": all_results,
+            "pipeline_averages": averages,
+            "best_pipeline": {"name": best[0], "scores": best[1]} if best else None,
+            "timestamp": _now(),
         }
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        import traceback; traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))
 
+
+# ── Session data ──────────────────────────────────────────────────────────────
 
 @app.get("/sessions/{session_id}/history")
-async def get_session_history(session_id: str):
-    """Get evaluation history for a session"""
+async def get_history(session_id: str):
     try:
-        history = await storage.get_session_history(session_id)
-        return {"session_id": session_id, "history": history}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"session_id": session_id, "history": await storage.get_session_history(session_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/sessions/{session_id}/analytics")
-async def get_session_analytics(session_id: str):
-    """Get aggregated analytics for a session"""
+async def get_analytics(session_id: str):
     try:
-        analytics = await storage.get_session_analytics(session_id)
-        return {"session_id": session_id, "analytics": analytics}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/pipelines")
-async def get_pipeline_configs():
-    """Get all pipeline configurations"""
-    return {
-        "pipelines": pipeline_manager.get_pipeline_configs()
-    }
-
-
-# ==================== CUSTOM PIPELINE ENDPOINTS ====================
-
-@app.post("/preference")
-async def record_preference(request: PreferenceRequest):
-    """Record user's preferred pipeline for a query
-    
-    Call this when user selects which pipeline gave the best answer.
-    """
-    try:
-        pipeline_manager.record_preference(
-            session_id=request.session_id,
-            query=request.query,
-            preferred_pipeline=request.preferred_pipeline
-        )
-        return {
-            "message": "Preference recorded",
-            "session_id": request.session_id,
-            "preferred_pipeline": request.preferred_pipeline
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"session_id": session_id, "analytics": await storage.get_session_analytics(session_id)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/sessions/{session_id}/preferences")
 async def get_preferences(session_id: str):
-    """Get all recorded preferences for a session"""
     try:
-        preferences = pipeline_manager.get_preferences(session_id)
-        analysis = pipeline_manager.analyze_preferences(session_id)
         return {
             "session_id": session_id,
-            "preferences": preferences,
-            "analysis": analysis
+            "preferences": pipeline_manager.get_preferences(session_id),
+            "analysis": pipeline_manager.analyze_preferences(session_id),
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/custom-pipeline/create")
-async def create_custom_pipeline(request: CreateCustomPipelineRequest):
-    """Create a custom fusion pipeline from selected source pipelines
-    
-    Example: Combine pipeline_c and pipeline_d into a new custom pipeline
-    that synthesizes their outputs.
-    """
-    try:
-        custom_config = pipeline_manager.create_custom_pipeline(
-            session_id=request.session_id,
-            name=request.name,
-            source_pipelines=request.source_pipelines,
-            fusion_strategy=request.fusion_strategy
-        )
-        return {
-            "message": "Custom pipeline created",
-            "custom_pipeline": {
-                "name": custom_config.name,
-                "source_pipelines": custom_config.source_pipelines,
-                "fusion_strategy": custom_config.fusion_strategy,
-                "description": custom_config.description
-            }
-        }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/sessions/{session_id}/custom-pipelines")
 async def get_custom_pipelines(session_id: str):
-    """Get all custom pipelines for a session"""
     try:
-        custom_pipelines = pipeline_manager.get_custom_pipelines(session_id)
         return {
             "session_id": session_id,
-            "custom_pipelines": custom_pipelines
+            "custom_pipelines": pipeline_manager.get_custom_pipelines(session_id),
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.delete("/sessions/{session_id}")
+async def delete_session(session_id: str):
+    try:
+        await storage.delete_session(session_id)
+        await pipeline_manager.cleanup_session(session_id)
+        return {"message": f"Session {session_id} deleted"}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ── Pipeline info ─────────────────────────────────────────────────────────────
+
+@app.get("/pipelines")
+async def get_pipeline_configs():
+    return {"pipelines": pipeline_manager.get_pipeline_configs()}
+
+
+# ── Preferences ───────────────────────────────────────────────────────────────
+
+@app.post("/preference")
+async def record_preference(request: PreferenceRequest):
+    try:
+        pipeline_manager.record_preference(
+            session_id=request.session_id,
+            query=request.query,
+            preferred_pipeline=request.preferred_pipeline,
+        )
+        return {"message": "Preference recorded", "preferred_pipeline": request.preferred_pipeline}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ── Custom pipelines ──────────────────────────────────────────────────────────
+
+@app.post("/custom-pipeline/create")
+async def create_custom_pipeline(request: CreateCustomPipelineRequest):
+    try:
+        cfg = pipeline_manager.create_custom_pipeline(
+            session_id=request.session_id,
+            name=request.name,
+            source_pipelines=request.source_pipelines,
+            fusion_strategy=request.fusion_strategy,
+        )
+        return {
+            "message": "Custom pipeline created",
+            "custom_pipeline": {
+                "name": cfg.name,
+                "source_pipelines": cfg.source_pipelines,
+                "fusion_strategy": cfg.fusion_strategy,
+                "description": cfg.description,
+            },
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/custom-pipeline/query")
 async def query_custom_pipeline(request: CustomPipelineQueryRequest):
-    """Query using a custom fusion pipeline
-    
-    This runs ONLY the source pipelines needed for this custom pipeline,
-    not all 4 pipelines - much more efficient!
-    """
     try:
-        # Get the custom pipeline config to find source pipelines
         custom_pipelines = pipeline_manager.get_custom_pipelines(request.session_id)
-        custom_config = None
-        for cp in custom_pipelines:
-            if cp['name'] == request.custom_pipeline_name:
-                custom_config = cp
-                break
-        
-        if not custom_config:
+        cfg = next(
+            (cp for cp in custom_pipelines if cp["name"] == request.custom_pipeline_name),
+            None,
+        )
+        if not cfg:
             raise ValueError(f"Custom pipeline '{request.custom_pipeline_name}' not found")
-        
-        # Run ONLY the source pipelines (not all 4)
-        source_pipeline_names = custom_config['source_pipelines']
-        print(f"\nRunning only source pipelines: {source_pipeline_names}")
-        
+
         pipeline_results = await pipeline_manager.run_specific_pipelines(
             session_id=request.session_id,
             query=request.query,
-            pipeline_names=source_pipeline_names
+            pipeline_names=cfg["source_pipelines"],
         )
-        
-        # Then run the custom pipeline fusion
         custom_result = await pipeline_manager.run_custom_pipeline(
             session_id=request.session_id,
             custom_pipeline_name=request.custom_pipeline_name,
             query=request.query,
-            existing_results=pipeline_results
+            existing_results=pipeline_results,
         )
-        
         return {
             "query": request.query,
             "custom_pipeline": request.custom_pipeline_name,
             "response": custom_result.response,
             "latency_ms": custom_result.latency_ms,
-            "source_pipelines_run": source_pipeline_names,
-            "source_results": [
-                {
-                    "pipeline": r.pipeline_name,
-                    "response": r.response[:200] + "..." if len(r.response) > 200 else r.response
-                }
-                for r in pipeline_results
-            ],
-            "retrieved_chunks_count": len(custom_result.retrieved_chunks)
+            "source_pipelines_run": cfg["source_pipelines"],
+            "retrieved_chunks_count": len(custom_result.retrieved_chunks),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.delete("/sessions/{session_id}")
-async def delete_session(session_id: str):
-    """Delete a session and all associated data"""
-    try:
-        await storage.delete_session(session_id)
-        await pipeline_manager.cleanup_session(session_id)
-        return {"message": f"Session {session_id} deleted successfully"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        import traceback; traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")

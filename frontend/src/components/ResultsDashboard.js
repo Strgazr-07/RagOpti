@@ -33,25 +33,35 @@ import CustomPipelineBuilder from './CustomPipelineBuilder';
 import { recordPreference } from '../services/api';
 
 const PIPELINE_COLORS = {
+  // v2 names
+  'pipeline_a_baseline':   '#3b82f6',
+  'pipeline_b_hybrid':     '#8b5cf6',
+  'pipeline_c_hyde':       '#f59e0b',
+  'pipeline_d_multiquery': '#10b981',
+  // legacy
   'pipeline_a_balanced': '#3b82f6',
-  'pipeline_b_large_context': '#ef4444',
+  'pipeline_b_large_context': '#8b5cf6',
   'pipeline_c_reranking': '#f59e0b',
   'pipeline_d_hybrid': '#10b981',
-  // Legacy names for backwards compatibility
   'pipeline_a_small_chunks': '#3b82f6',
-  'pipeline_b_large_chunks': '#ef4444',
+  'pipeline_b_large_chunks': '#8b5cf6',
   'pipeline_a': '#3b82f6',
-  'pipeline_b': '#ef4444',
+  'pipeline_b': '#8b5cf6',
   'pipeline_c': '#f59e0b',
   'pipeline_d': '#10b981',
 };
 
 const PIPELINE_LABELS = {
+  // v2 names
+  'pipeline_a_baseline':   'A — Baseline',
+  'pipeline_b_hybrid':     'B — Hybrid',
+  'pipeline_c_hyde':       'C — HyDE',
+  'pipeline_d_multiquery': 'D — Multi-query',
+  // legacy
   'pipeline_a_balanced': 'Pipeline A',
   'pipeline_b_large_context': 'Pipeline B',
   'pipeline_c_reranking': 'Pipeline C',
   'pipeline_d_hybrid': 'Pipeline D',
-  // Legacy names
   'pipeline_a_small_chunks': 'Pipeline A',
   'pipeline_b_large_chunks': 'Pipeline B',
   'pipeline_a': 'Pipeline A',
@@ -61,11 +71,16 @@ const PIPELINE_LABELS = {
 };
 
 const PIPELINE_DESCRIPTIONS = {
+  // v2 names
+  'pipeline_a_baseline':   'Dense Retrieval',
+  'pipeline_b_hybrid':     'BM25 + Dense Fusion',
+  'pipeline_c_hyde':       'HyDE Query Expansion',
+  'pipeline_d_multiquery': 'Multi-query + Reranking',
+  // legacy
   'pipeline_a_balanced': 'Balanced Chunks',
   'pipeline_b_large_context': 'Large Context',
   'pipeline_c_reranking': 'With Reranking',
   'pipeline_d_hybrid': 'Hybrid Approach',
-  // Legacy names
   'pipeline_a_small_chunks': 'Small Chunks',
   'pipeline_b_large_chunks': 'Large Chunks',
   'pipeline_a': 'Balanced Chunks',
@@ -123,21 +138,22 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
     ? validResults.find(r => r.pipeline_name === results.best_pipeline.name)
     : validResults.find(r => r.pipeline_name === bestOverall?.pipeline);
 
-  // Prepare chart data - use aggregated averages for batch, or current results for single
+  // Prepare chart data - use aggregated averages for batch, or current results for single.
+  // The v2 backend sends plain score keys (relevance, overall, …) NOT avg_relevance / overall_score.
   const chartResults = isBatchResult && results.pipeline_averages
     ? Object.entries(results.pipeline_averages).map(([name, scores]) => ({
         pipeline_name: name,
         scores: {
-          relevance: scores?.avg_relevance || 0,
-          coherence: scores?.avg_coherence || 0,
-          accuracy: scores?.avg_accuracy || 0,
-          completeness: scores?.avg_completeness || 0,
-          overall: scores?.overall_score || 0
+          relevance:    Number(scores?.relevance    ?? scores?.avg_relevance    ?? 0),
+          coherence:    Number(scores?.coherence    ?? scores?.avg_coherence    ?? 0),
+          accuracy:     Number(scores?.accuracy     ?? scores?.avg_accuracy     ?? 0),
+          completeness: Number(scores?.completeness ?? scores?.avg_completeness ?? 0),
+          overall:      Number(scores?.overall      ?? scores?.overall_score    ?? 0),
         },
-        latency_ms: scores?.avg_latency_ms || 0
+        latency_ms: Number(scores?.avg_latency_ms ?? 0),
       }))
     : validResults;
-  
+
   // If no valid results, show error message
   if (validResults.length === 0 && (!isBatchResult || !results.pipeline_averages)) {
     return (
@@ -156,26 +172,35 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
     );
   }
 
-  // Prepare chart data with safety checks
-  const radarData = chartResults && chartResults.length > 0 && chartResults[0]?.scores
-    ? Object.keys(chartResults[0].scores)
-        .filter(key => key !== 'overall')
-        .map(metric => {
-          const entry = { metric: metric.charAt(0).toUpperCase() + metric.slice(1) };
-          chartResults.forEach(result => {
-            entry[result.pipeline_name] = ((result.scores?.[metric] || 0) * 100).toFixed(0);
-          });
-          return entry;
-        })
-    : [];
+  // ---------- Chart data (all values MUST be JS numbers, never strings) ----------
 
-  const barData = (chartResults || [])
-    .filter(result => result && result.scores)
-    .map(result => ({
-      name: PIPELINE_LABELS[result.pipeline_name] || result.pipeline_name,
-      score: ((result.scores?.overall || 0) * 100).toFixed(1),
-      pipelineName: result.pipeline_name,
-    })).sort((a, b) => b.score - a.score);
+  // Helper: safely convert a score to a 0-100 number
+  const pct = (v) => Math.round(Number(v || 0) * 100);
+
+  // Radar: one entry per metric, each entry has { metric, pipeline_a_baseline: 72, … }
+  const RADAR_METRICS = ['accuracy', 'relevance', 'completeness', 'coherence', 'groundedness', 'faithfulness'];
+  const radarData = RADAR_METRICS
+    .filter(m => chartResults.some(r => r.scores?.[m] !== undefined))   // only include metrics present in data
+    .map(metric => {
+      const entry = { metric: metric.charAt(0).toUpperCase() + metric.slice(1) };
+      chartResults.forEach(r => {
+        entry[r.pipeline_name] = pct(r.scores?.[metric]);
+      });
+      return entry;
+    });
+
+  // Bar: one entry per pipeline, sorted best → worst
+  const barData = chartResults
+    .filter(r => r?.scores)
+    .map(r => ({
+      name: getPipelineLabel(r.pipeline_name),
+      score: pct(r.scores?.overall),
+      pipelineName: r.pipeline_name,
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  // Debug (remove after verifying charts work)
+  console.log('[Charts] radarData', radarData, 'barData', barData);
 
   const sortedResults = [...(currentResults || [])]
     .filter(r => r && r.scores)
@@ -272,7 +297,7 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
             </div>
             <div className="text-right">
               <div className="text-4xl font-bold">
-                {(results.best_pipeline.scores.overall_score * 100).toFixed(0)}%
+                {((results.best_pipeline.scores?.overall ?? 0) * 100).toFixed(0)}%
               </div>
               <p className="text-sm text-white/80">Average Score</p>
             </div>
@@ -280,19 +305,19 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
           <div className="mt-4 pt-4 border-t border-white/20 grid grid-cols-2 md:grid-cols-4 gap-4">
             <div>
               <p className="text-xs text-white/60">Avg Relevance</p>
-              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_relevance * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{((results.best_pipeline.scores?.relevance ?? 0) * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Coherence</p>
-              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_coherence * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{((results.best_pipeline.scores?.coherence ?? 0) * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Accuracy</p>
-              <p className="text-lg font-semibold">{(results.best_pipeline.scores.avg_accuracy * 100).toFixed(0)}%</p>
+              <p className="text-lg font-semibold">{((results.best_pipeline.scores?.accuracy ?? 0) * 100).toFixed(0)}%</p>
             </div>
             <div>
               <p className="text-xs text-white/60">Avg Latency</p>
-              <p className="text-lg font-semibold">{results.best_pipeline.scores.avg_latency_ms.toFixed(0)}ms</p>
+              <p className="text-lg font-semibold">{(results.best_pipeline.scores?.avg_latency_ms ?? 0).toFixed(0)}ms</p>
             </div>
           </div>
         </motion.div>
@@ -394,7 +419,7 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
                 <PolarGrid stroke="#e5e7eb" />
                 <PolarAngleAxis dataKey="metric" tick={{ fill: '#6b7280', fontSize: 12 }} />
                 <PolarRadiusAxis angle={30} domain={[0, 100]} tick={{ fill: '#9ca3af', fontSize: 10 }} />
-                {(validResults || []).map((result) => (
+                {(chartResults || []).map((result) => (
                   <Radar
                     key={result.pipeline_name}
                     name={getPipelineLabel(result.pipeline_name)}
@@ -412,6 +437,7 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
                     borderRadius: '12px',
                     boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)',
                   }}
+                  formatter={(value) => [`${value}%`, '']}
                 />
               </RadarChart>
             </ResponsiveContainer>
@@ -447,9 +473,9 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
           </div>
           <div className="h-72">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={barData} layout="vertical" margin={{ left: 20, right: 20 }}>
+              <BarChart data={barData} layout="vertical" margin={{ left: 10, right: 20, top: 4, bottom: 4 }}>
                 <XAxis type="number" domain={[0, 100]} tick={{ fill: '#6b7280', fontSize: 12 }} />
-                <YAxis dataKey="name" type="category" tick={{ fill: '#374151', fontSize: 13, fontWeight: 500 }} width={90} />
+                <YAxis dataKey="name" type="category" tick={{ fill: '#374151', fontSize: 12, fontWeight: 500 }} width={120} />
                 <Tooltip
                   contentStyle={{
                     backgroundColor: '#fff',
@@ -459,7 +485,7 @@ const ResultsDashboard = ({ results, onNewQuery, sessionId }) => {
                   }}
                   formatter={(value) => [`${value}%`, 'Score']}
                 />
-                <Bar dataKey="score" radius={[0, 6, 6, 0]}>
+                <Bar dataKey="score" radius={[0, 6, 6, 0]} fill="#3b82f6" minPointSize={5}>
                   {barData.map((entry, index) => (
                     <Cell
                       key={`cell-${index}`}

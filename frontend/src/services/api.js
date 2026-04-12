@@ -1,6 +1,9 @@
 import axios from 'axios';
 
-const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+// In Vite, use import.meta.env (not process.env).
+// Empty string means relative URLs — the dev-server proxy (vite.config.js)
+// and the production Nginx config both forward API calls to the backend.
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 
 const api = axios.create({
   baseURL: API_BASE_URL,
