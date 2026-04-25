@@ -15,14 +15,26 @@ import {
   getCustomPipelines,
   queryCustomPipeline,
   getPreferences,
+  getPipelineConfigs,
 } from '../services/api';
 
-const PIPELINE_INFO = {
-  'pipeline_a_balanced': { label: 'Pipeline A', desc: 'Fast (Speed Focus)', color: '#3b82f6' },
-  'pipeline_b_large_context': { label: 'Pipeline B', desc: 'Balanced (General Use)', color: '#ef4444' },
-  'pipeline_c_reranking': { label: 'Pipeline C', desc: 'Precision (Reranking)', color: '#f59e0b' },
-  'pipeline_d_hybrid': { label: 'Pipeline D', desc: 'Max Coverage (Complex)', color: '#10b981' },
+// v2 pipeline names — also the fallback if the /pipelines API call fails.
+const DEFAULT_pipelineInfo = {
+  'pipeline_a_baseline':   { label: 'A — Baseline',    desc: 'Dense Retrieval',           color: '#3b82f6' },
+  'pipeline_b_hybrid':     { label: 'B — Hybrid',      desc: 'BM25 + Dense Fusion',       color: '#8b5cf6' },
+  'pipeline_c_hyde':       { label: 'C — HyDE',        desc: 'HyDE Query Expansion',      color: '#f59e0b' },
+  'pipeline_d_multiquery': { label: 'D — Multi-query', desc: 'Multi-query + Reranking',   color: '#10b981' },
 };
+
+// Colour palette used for any pipeline name not in DEFAULT_pipelineInfo
+const FALLBACK_COLORS = ['#3b82f6', '#8b5cf6', '#f59e0b', '#10b981', '#ec4899', '#06b6d4'];
+
+// Format a snake_case pipeline name into a readable label
+const formatLabel = (name) =>
+  name
+    .replace(/^pipeline_/i, '')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
 
 const FUSION_STRATEGIES = [
   { id: 'synthesize', name: 'Synthesize', desc: 'LLM combines best parts of all responses' },
@@ -37,6 +49,7 @@ const CustomPipelineBuilder = ({ sessionId, onClose, currentQuery }) => {
   const [customName, setCustomName] = useState('');
   const [customPipelines, setCustomPipelines] = useState([]);
   const [preferences, setPreferences] = useState(null);
+  const [pipelineInfo, setPipelineInfo] = useState(DEFAULT_pipelineInfo);
   const [isCreating, setIsCreating] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
@@ -44,16 +57,33 @@ const CustomPipelineBuilder = ({ sessionId, onClose, currentQuery }) => {
   const [error, setError] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
 
-  // Load existing custom pipelines and preferences
+  // Load existing custom pipelines, preferences, AND live pipeline configs
   useEffect(() => {
     const loadData = async () => {
       try {
-        const [pipelinesData, prefsData] = await Promise.all([
+        const [pipelinesData, prefsData, configsData] = await Promise.all([
           getCustomPipelines(sessionId),
           getPreferences(sessionId),
+          getPipelineConfigs(),
         ]);
         setCustomPipelines(pipelinesData.custom_pipelines || []);
         setPreferences(prefsData);
+
+        // Build pipelineInfo from the backend's actual pipeline list —
+        // guarantees we always send names the backend recognises.
+        const livePipelines = configsData?.pipelines || [];
+        if (livePipelines.length > 0) {
+          const info = {};
+          livePipelines.forEach((p, idx) => {
+            const fallback = DEFAULT_pipelineInfo[p.name] || {};
+            info[p.name] = {
+              label: fallback.label || formatLabel(p.name),
+              desc: fallback.desc || p.description || p.retrieval_strategy || '',
+              color: fallback.color || FALLBACK_COLORS[idx % FALLBACK_COLORS.length],
+            };
+          });
+          setPipelineInfo(info);
+        }
 
         // Auto-select recommended pipelines if available
         if (prefsData?.analysis?.top_pipelines?.length >= 2) {
@@ -213,7 +243,7 @@ const CustomPipelineBuilder = ({ sessionId, onClose, currentQuery }) => {
               )}
 
               <div className="grid grid-cols-2 gap-3">
-                {Object.entries(PIPELINE_INFO).map(([name, info]) => (
+                {Object.entries(pipelineInfo).map(([name, info]) => (
                   <motion.button
                     key={name}
                     whileHover={{ scale: 1.02 }}
@@ -298,7 +328,7 @@ const CustomPipelineBuilder = ({ sessionId, onClose, currentQuery }) => {
                 <ul className="text-sm text-gray-600 space-y-1">
                   <li>
                     <strong>Combining:</strong>{' '}
-                    {selectedPipelines.map((p) => PIPELINE_INFO[p]?.label).join(' + ')}
+                    {selectedPipelines.map((p) => pipelineInfo[p]?.label).join(' + ')}
                   </li>
                   <li>
                     <strong>Strategy:</strong>{' '}
@@ -335,7 +365,7 @@ const CustomPipelineBuilder = ({ sessionId, onClose, currentQuery }) => {
                             {cp.name}
                           </div>
                           <div className="text-sm text-purple-700">
-                            {cp.source_pipelines.map((p) => PIPELINE_INFO[p]?.label).join(' + ')}{' '}
+                            {cp.source_pipelines.map((p) => pipelineInfo[p]?.label).join(' + ')}{' '}
                             ({cp.fusion_strategy})
                           </div>
                         </div>
